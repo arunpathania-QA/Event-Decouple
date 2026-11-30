@@ -17,6 +17,11 @@ export async function settleConfirmUser(page: Page, participantMatch: string): P
   await expect(page.locator('sd-email-type-renderer').getByText(/@/).first()).toBeVisible({ timeout: 45_000 });
   await expect(contactDetails).toBeVisible({ timeout: 15_000 });
   await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => undefined);
+
+  const nextButtons = page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ });
+  const count = await nextButtons.count();
+  const next = count > 1 ? nextButtons.last() : count === 1 ? nextButtons.first() : page.getByRole('button', { name: /^Next$/ }).first();
+  await expect(next).toBeEnabled({ timeout: 45_000 });
 }
 
 /** Visible persona validation text. Read this when Next leaves the step for Home. */

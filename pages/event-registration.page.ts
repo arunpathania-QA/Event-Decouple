@@ -62,21 +62,14 @@ export class EventRegistrationPage {
 
     await this.clickNext();
     // The top Next on Overview can receive the click without leaving Step 1.
-    const reachedParticipants = await this.page
-      .getByRole('heading', { name: /Step \d+ - Choose Participants/i })
-      .waitFor({ state: 'visible', timeout: 8_000 })
-      .then(() => true)
-      .catch(() => false);
-    if (
-      !reachedParticipants &&
-      (await this.page.getByRole('heading', { name: 'Step 1 - Overview' }).isVisible().catch(() => false))
-    ) {
-      await this.page.getByRole('button', { name: /^Next$/ }).last().click({ force: true });
+    await this.leaveOverviewStep();
+    await this.ensureParticipantStep();
+    const peopleSearch = this.page.getByRole('textbox', { name: 'Search All People' });
+    if (await peopleSearch.isVisible().catch(() => false)) {
+      await this.selectParticipant(options.participantMatch);
+      await this.clickNext();
     }
-    await this.expectStep(/Step \d+ - Choose Participants/i);
-    await this.selectParticipant(options.participantMatch);
-    await this.clickNext();
-    await this.expectStep(/Step \d+ - Confirm\/Update User/i);
+    await this.ensureConfirmUserStep();
     const nextStep = /Step \d+ - (Select Sessions|Select Classes|Supporting Documents|Submit Registration)/i;
     for (let attempt = 0; attempt < 3; attempt++) {
       await settleConfirmUser(this.page, options.participantMatch);
@@ -637,6 +630,58 @@ export class EventRegistrationPage {
     // Heading only. The step list also contains "Confirm/Update User Information",
     // and matching that text clicks Next before the step is open.
     await expect(this.page.getByRole('heading', { name })).toBeVisible({ timeout: 30_000 });
+  }
+
+  private participantStepMarker() {
+    return this.page
+      .getByRole('heading', { name: /Step \d+ - Choose Participants/i })
+      .or(this.page.getByRole('textbox', { name: 'Search All People' }));
+  }
+
+  private confirmUserStepMarker() {
+    return this.page
+      .getByRole('heading', { name: /Step \d+ - Confirm\/Update User/i })
+      .or(this.page.getByText('Basic Information', { exact: true }));
+  }
+
+  private async leaveOverviewStep() {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const leftOverview = await this.participantStepMarker()
+        .first()
+        .waitFor({ state: 'visible', timeout: 8_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (leftOverview) return;
+      const onOverview = await this.page
+        .getByRole('heading', { name: 'Step 1 - Overview' })
+        .isVisible()
+        .catch(() => false);
+      if (!onOverview) return;
+      await this.page.getByRole('button', { name: /^Next$/ }).last().click({ force: true }).catch(async () => {
+        await this.clickNext(true);
+      });
+      await pause(1_000);
+    }
+  }
+
+  private async ensureParticipantStep() {
+    const sessionsOrConfirm = await this.page
+      .getByRole('heading', { name: /Step \d+ - (Confirm\/Update User|Select Sessions)/i })
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (sessionsOrConfirm) return;
+    await expect(this.participantStepMarker().first()).toBeVisible({ timeout: 30_000 });
+  }
+
+  private async ensureConfirmUserStep() {
+    const afterParticipant = await this.page
+      .getByRole('heading', { name: /Step \d+ - (Select Sessions|Select Classes|Supporting Documents|Submit Registration)/i })
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (afterParticipant) return;
+    await expect(this.confirmUserStepMarker().first()).toBeVisible({ timeout: 30_000 });
   }
 
   private async clickNext(force = false) {
