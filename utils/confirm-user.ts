@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test';
+import { pause } from './pause';
 
 /**
  * Step 3 – Confirm/Update User Information.
@@ -22,6 +23,22 @@ export async function settleConfirmUser(page: Page, participantMatch: string): P
   const count = await nextButtons.count();
   const next = count > 1 ? nextButtons.last() : count === 1 ? nextButtons.first() : page.getByRole('button', { name: /^Next$/ }).first();
   await expect(next).toBeEnabled({ timeout: 45_000 });
+}
+
+/**
+ * Confirm/Update User: the sticky header Next can post an incomplete user-info form to Home.
+ * Footer submit Next is reliable across Support, QA, and Hotfix.
+ */
+export async function clickConfirmUserNext(page: Page): Promise<void> {
+  const submitNext = page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ });
+  const count = await submitNext.count();
+  const footer = count > 1 ? submitNext.last() : count === 1 ? submitNext.first() : page.getByRole('button', { name: /^Next$/ }).last();
+  await footer.scrollIntoViewIfNeeded();
+  await expect(footer).toBeEnabled({ timeout: 45_000 });
+  await pause(500);
+  await footer.click({ force: true }).catch(async () => {
+    await footer.evaluate((el: HTMLElement) => el.click());
+  });
 }
 
 /** Visible persona validation text. Read this when Next leaves the step for Home. */

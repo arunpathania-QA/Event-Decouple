@@ -1,5 +1,5 @@
 import { expect, type Page } from '@playwright/test';
-import { confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
+import { clickConfirmUserNext, confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
 import { pause } from '../utils/pause';
 
 /**
@@ -71,21 +71,25 @@ export class EventRegistrationPage {
     }
     await this.ensureConfirmUserStep();
     const nextStep = /Step \d+ - (Select Sessions|Select Classes|Supporting Documents|Submit Registration)/i;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const sessionsSearch = this.page.getByRole('textbox', { name: /Search sessions/i });
+    for (let attempt = 0; attempt < 4; attempt++) {
       await settleConfirmUser(this.page, options.participantMatch);
-      await this.clickNext();
-      const advanced = await this.page
-        .getByRole('heading', { name: nextStep })
-        .first()
-        .waitFor({ state: 'visible', timeout: 30_000 })
-        .then(() => true)
-        .catch(() => false);
+      await clickConfirmUserNext(this.page);
+      const advanced = await Promise.race([
+        this.page
+          .getByRole('heading', { name: nextStep })
+          .first()
+          .waitFor({ state: 'visible', timeout: 35_000 })
+          .then(() => true)
+          .catch(() => false),
+        sessionsSearch.waitFor({ state: 'visible', timeout: 35_000 }).then(() => true).catch(() => false),
+      ]);
       if (advanced) break;
       if (!/\/pages\/home/i.test(this.page.url())) continue;
-      console.log('[Wizard] Confirm/Update User Next went Home, returning to the form');
+      console.log(`[Wizard] Confirm/Update User Next went Home, returning to the form (${attempt + 1}/4)`);
       await this.page.goBack({ waitUntil: 'domcontentloaded' });
       await pause(2_000);
-      if (attempt === 2) {
+      if (attempt === 3) {
         const validation = await confirmValidationMessage(this.page);
         throw new Error(
           `Confirm/Update User Next sent the browser to Home. Participant profile was not edited. Validation: ${validation}`,

@@ -5,6 +5,8 @@
   "scripts": {
     "test": "playwright test",
     "test:headed": "playwright test --headed",
+    "test:registration": "playwright test --project=registration --workers=1",
+    "test:registration:headed": "playwright test --project=registration --workers=1 --headed",
     "test:workflow": "playwright test tests/events/create-event-setup.spec.ts --workers=1",
     "test:workflow:headed": "playwright test tests/events/create-event-setup.spec.ts --headed --workers=1",
     "test:ui": "playwright test --ui",

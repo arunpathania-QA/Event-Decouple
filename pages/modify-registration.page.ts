@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from '@playwright/test';
-import { confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
+import { clickConfirmUserNext, confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
 import { pause } from '../utils/pause';
 import { RegistrationDetailPage, type RegistrationIdentity } from './registration-detail.page';
 
@@ -158,7 +158,7 @@ export class ModifyRegistrationPage {
       await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
       if (await this.onSessionsStep()) return;
       await settleConfirmUser(this.page, participantMatch);
-      await this.clickConfirmUserNext();
+      await clickConfirmUserNext(this.page);
       const advanced = await this.sessionsStep()
         .first()
         .waitFor({ state: 'visible', timeout: 30_000 })
@@ -180,7 +180,7 @@ export class ModifyRegistrationPage {
       // Some workflows insert Approvals Needed before sessions. Leave it untouched.
       const stillConfirm = await this.page.getByText('Basic Information', { exact: true }).isVisible().catch(() => false);
       if (!stillConfirm) {
-        await this.clickConfirmUserNext();
+        await clickConfirmUserNext(this.page);
         const afterApproval = await this.sessionsStep()
           .first()
           .waitFor({ state: 'visible', timeout: 20_000 })
@@ -467,19 +467,4 @@ export class ModifyRegistrationPage {
     });
   }
 
-  /**
-   * Confirm/Update User: the sticky header Next can post an incomplete user-info form to Home.
-   * The footer submit Next matches the Register wizard and is reliable on QA.
-   */
-  private async clickConfirmUserNext() {
-    const submitNext = this.page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ });
-    const count = await submitNext.count();
-    const footer = count > 1 ? submitNext.last() : submitNext.first();
-    await footer.scrollIntoViewIfNeeded();
-    await expect(footer).toBeEnabled({ timeout: 30_000 });
-    await pause(500);
-    await footer.click({ force: true }).catch(async () => {
-      await footer.evaluate((el: HTMLElement) => el.click());
-    });
-  }
 }
