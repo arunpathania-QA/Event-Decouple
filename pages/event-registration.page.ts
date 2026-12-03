@@ -23,21 +23,20 @@ export class EventRegistrationPage {
 
   async openRegisterFromEventDetail() {
     // Recording: getByText('Register').click() then Step 1 - Overview.
-    // The header badge keeps Register disabled until class setup has propagated.
+    // After class setup, goto can paint only the tab shell. Reload until the header Register appears.
     const notSetup = this.page.getByText(/Registration Not Setup/i).first();
     const register = this.page.getByText('Register', { exact: true }).first();
+    const eventShell = this.page.getByText('Event Detail', { exact: true }).or(this.page.getByText('General', { exact: true }));
 
     for (let attempt = 1; attempt <= 6; attempt++) {
-      await expect(register).toBeVisible({ timeout: 20_000 });
-      await pause(1_500);
-      if (!(await notSetup.isVisible().catch(() => false))) {
-        break;
-      }
+      await eventShell.first().waitFor({ state: 'visible', timeout: 20_000 }).catch(() => undefined);
+      const ready = await register.waitFor({ state: 'visible', timeout: 12_000 }).then(() => true).catch(() => false);
+      if (ready && !(await notSetup.isVisible().catch(() => false))) break;
       console.log(`[Event Register not ready — reload ${attempt}/6]`, this.page.url());
       await this.page.reload({ waitUntil: 'domcontentloaded' });
       await pause(2_000);
     }
-    await pause(1_000);
+    await expect(register).toBeVisible({ timeout: 20_000 });
     if (await notSetup.isVisible().catch(() => false)) {
       throw new Error(
         'Event still shows "Registration Not Setup" after class setup. Confirm class require-registration, dates, capacity, and price were saved.',
@@ -189,7 +188,23 @@ export class EventRegistrationPage {
   private async selectParticipant(match: string) {
     const nameSearch = this.page.getByRole('textbox', { name: 'Search All People' });
     const emailSearch = this.page.getByRole('textbox', { name: 'Search Email' });
-    await expect(nameSearch).toBeVisible({ timeout: 20_000 });
+    const stepHeading = this.page.getByRole('heading', { name: /Step \d+ - Choose Participants/i });
+
+    for (let load = 1; load <= 3; load++) {
+      await expect(nameSearch).toBeVisible({ timeout: 20_000 });
+      const listed = await this.page
+        .locator('table')
+        .getByRole('link')
+        .first()
+        .waitFor({ state: 'visible', timeout: 15_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (listed) break;
+      console.log(`[Wizard] Choose Participants not loaded, reload ${load}/3`);
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+      await pause(2_000);
+      await stepHeading.waitFor({ state: 'visible', timeout: 30_000 }).catch(() => undefined);
+    }
 
     await this.page
       .waitForResponse(
@@ -676,13 +691,29 @@ export class EventRegistrationPage {
   }
 
   private async ensureParticipantStep() {
-    const sessionsOrConfirm = await this.page
-      .getByRole('heading', { name: /Step \d+ - (Confirm\/Update User|Select Sessions)/i })
-      .first()
-      .isVisible()
-      .catch(() => false);
-    if (sessionsOrConfirm) return;
-    await expect(this.participantStepMarker().first()).toBeVisible({ timeout: 30_000 });
+    const skippedAhead = this.page.getByRole('heading', {
+      name: /Step \d+ - (Confirm\/Update User|Select Sessions)/i,
+    });
+    const heading = this.page.getByRole('heading', { name: /Step \d+ - Choose Participants/i });
+    const peopleSearch = this.page.getByRole('textbox', { name: 'Search All People' });
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (await skippedAhead.first().isVisible().catch(() => false)) return;
+      const headingReady = await heading
+        .waitFor({ state: 'visible', timeout: 15_000 })
+        .then(() => true)
+        .catch(() => false);
+      const searchReady =
+        headingReady &&
+        (await peopleSearch.waitFor({ state: 'visible', timeout: 12_000 }).then(() => true).catch(() => false));
+      if (searchReady) return;
+      console.log(`[Wizard] Choose Participants page not loaded, reload ${attempt}/3`);
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+      await pause(2_000);
+    }
+
+    if (await skippedAhead.first().isVisible().catch(() => false)) return;
+    await expect(peopleSearch).toBeVisible({ timeout: 20_000 });
   }
 
   private async ensureConfirmUserStep() {
