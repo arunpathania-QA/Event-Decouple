@@ -70,7 +70,9 @@ export class EventRegistrationPage {
       await this.clickNext();
     }
     await this.ensureConfirmUserStep();
-    const nextStep = /Step \d+ - (Select Sessions|Select Classes|Supporting Documents|Submit Registration)/i;
+    // Support labels the class step "Step 5 - Classes"; other tenants use "Select Classes".
+    const classStep = /Step \d+ - (?:Select )?Classes/i;
+    const nextStep = /Step \d+ - (Select Sessions|(?:Select )?Classes|Supporting Documents|Submit Registration)/i;
     const sessionsSearch = this.page.getByRole('textbox', { name: /Search sessions/i });
     for (let attempt = 0; attempt < 4; attempt++) {
       await settleConfirmUser(this.page, options.participantMatch);
@@ -119,13 +121,13 @@ export class EventRegistrationPage {
       });
       await pause(2_500);
       await expect(
-        heading(/Step \d+ - (Select Classes|Supporting Documents|Submit Registration)/i),
+        heading(/Step \d+ - ((?:Select )?Classes|Supporting Documents|Submit Registration)/i),
       ).toBeVisible({ timeout: 45_000 });
     }
 
-    if (await heading(/Step \d+ - Select Classes/i).isVisible().catch(() => false)) {
+    if (await heading(classStep).isVisible().catch(() => false)) {
       console.log('[Wizard] selecting class Unit Price checkbox');
-      await expect(heading(/Step \d+ - Select Classes/i)).toBeVisible({ timeout: 45_000 });
+      await expect(heading(classStep)).toBeVisible({ timeout: 45_000 });
       await this.selectAndVerifySessionOrClass('class');
       await pause(1_500);
       await this.page.getByRole('button', { name: 'Next' }).first().click({ force: true }).catch(async () => {
@@ -341,27 +343,32 @@ export class EventRegistrationPage {
       .waitFor({ state: 'visible', timeout: 45_000 })
       .catch(() => undefined);
     await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
-    // The class grid can sit on a spinner after "Loading..." is gone. Re-enter the step if the price cell never renders.
+    // The class grid can sit on a spinner after the step heading is already visible.
+    // Wait for a price cell before leaving the step. Header Next does not return from Sessions.
     if (kind === 'class') {
-      const classGrid = this.page
-        .getByRole('cell', { name: /^(uncheck_icon|check_icon|disabled_check)\s*\$/i })
-        .or(this.page.getByText('Added', { exact: true }))
+      const classPrice = this.page
+        .getByRole('cell', { name: /(?:uncheck_icon|check_icon|disabled_check)\s*\$/i })
         .first();
+      const classStep = this.page.getByRole('heading', { name: /Step \d+ - (?:Select )?Classes/i });
       for (let loadAttempt = 1; loadAttempt <= 3; loadAttempt += 1) {
         await this.page.locator('.loader').first().waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => undefined);
-        if (await classGrid.isVisible().catch(() => false)) break;
+        const ready = await classPrice
+          .waitFor({ state: 'visible', timeout: 20_000 })
+          .then(() => true)
+          .catch(() => false);
+        if (ready) break;
         console.log(`[Wizard] class list still loading, re-enter step ${loadAttempt}/3`);
-        await this.page.getByRole('link', { name: 'Previous' }).first().click();
+        await this.page.getByRole('link', { name: 'Previous' }).last().click();
         await expect(this.page.getByRole('heading', { name: /Step \d+ - Select Sessions/i })).toBeVisible({
           timeout: 20_000,
         });
-        await this.page.getByRole('button', { name: 'Next' }).first().click({ force: true });
-        await expect(this.page.getByRole('heading', { name: /Step \d+ - Select Classes/i })).toBeVisible({
-          timeout: 20_000,
-        });
+        const nextButtons = this.page.getByRole('button', { name: /^Next$/ });
+        const next = (await nextButtons.count()) > 1 ? nextButtons.last() : nextButtons.first();
+        await next.click({ force: true });
+        await expect(classStep).toBeVisible({ timeout: 20_000 });
         await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
       }
-      await expect(classGrid).toBeVisible({ timeout: 30_000 });
+      await expect(classPrice).toBeVisible({ timeout: 30_000 });
     }
     await pause(kind === 'class' ? 1_000 : 2_000);
 
@@ -680,7 +687,7 @@ export class EventRegistrationPage {
 
   private async ensureConfirmUserStep() {
     const afterParticipant = await this.page
-      .getByRole('heading', { name: /Step \d+ - (Select Sessions|Select Classes|Supporting Documents|Submit Registration)/i })
+      .getByRole('heading', { name: /Step \d+ - (Select Sessions|(?:Select )?Classes|Supporting Documents|Submit Registration)/i })
       .first()
       .isVisible()
       .catch(() => false);
