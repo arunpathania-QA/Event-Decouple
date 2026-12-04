@@ -358,29 +358,19 @@ export class EventRegistrationPage {
       .waitFor({ state: 'visible', timeout: 45_000 })
       .catch(() => undefined);
     await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
-    // The class grid can sit on a spinner after the step heading is already visible.
-    // Wait for a price cell before leaving the step. Header Next does not return from Sessions.
+    // Stay on Classes and let the price list finish. Previous closes the page in CI.
     if (kind === 'class') {
       const classPrice = this.page
         .getByRole('cell', { name: /(?:uncheck_icon|check_icon|disabled_check)\s*\$/i })
         .first();
-      const classStep = this.page.getByRole('heading', { name: /Step \d+ - (?:Select )?Classes/i });
-      for (let loadAttempt = 1; loadAttempt <= 3; loadAttempt += 1) {
-        await this.page.locator('.loader').first().waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => undefined);
-        const ready = await classPrice
-          .waitFor({ state: 'visible', timeout: 20_000 })
-          .then(() => true)
-          .catch(() => false);
-        if (ready) break;
-        console.log(`[Wizard] class list still loading, re-enter step ${loadAttempt}/3`);
-        await this.page.getByRole('link', { name: 'Previous' }).last().click();
-        await expect(this.page.getByRole('heading', { name: /Step \d+ - Select Sessions/i })).toBeVisible({
-          timeout: 20_000,
-        });
-        const nextButtons = this.page.getByRole('button', { name: /^Next$/ });
-        const next = (await nextButtons.count()) > 1 ? nextButtons.last() : nextButtons.first();
-        await next.click({ force: true });
-        await expect(classStep).toBeVisible({ timeout: 20_000 });
+      await this.page.locator('.loader').first().waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => undefined);
+      const ready = await classPrice
+        .waitFor({ state: 'visible', timeout: 45_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (!ready && !this.page.isClosed()) {
+        console.log('[Wizard] class list still loading, refresh once');
+        await this.page.reload({ waitUntil: 'domcontentloaded' });
         await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
       }
       await expect(classPrice).toBeVisible({ timeout: 30_000 });

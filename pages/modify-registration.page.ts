@@ -242,11 +242,20 @@ export class ModifyRegistrationPage {
     }
 
     const documents = this.page.getByRole('heading', { name: /Supporting Documents/i });
+    await Promise.race([
+      this.reviewStep().first().waitFor({ state: 'visible', timeout: 20_000 }),
+      documents.waitFor({ state: 'visible', timeout: 20_000 }),
+    ]).catch(() => undefined);
+
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (await this.reviewStep().first().isVisible().catch(() => false)) break;
       if (!(await documents.isVisible().catch(() => false))) break;
+      const next = this.page.getByRole('button', { name: /^Next$/ }).last();
+      if (!(await next.isVisible().catch(() => false))) {
+        await next.waitFor({ state: 'visible', timeout: 15_000 });
+      }
       console.log(`[Modify] Supporting Documents — Next ${attempt}/3`);
-      await this.clickFooterNext();
+      await next.click({ force: true });
       const onReview = await this.reviewStep()
         .first()
         .waitFor({ state: 'visible', timeout: 20_000 })
@@ -254,7 +263,7 @@ export class ModifyRegistrationPage {
         .catch(() => false);
       if (onReview) break;
     }
-    await expect(this.reviewStep().first()).toBeVisible({ timeout: 45_000 });
+    await expect(this.reviewStep().first()).toBeVisible({ timeout: 30_000 });
   }
 
   async reviewAndSubmit() {
@@ -459,16 +468,6 @@ export class ModifyRegistrationPage {
       : this.page.getByRole('button', { name: /^Next$/ }).first();
     await expect(next).toBeVisible({ timeout: 15_000 });
     await expect(next).toBeEnabled({ timeout: 30_000 });
-    await next.click({ force: true });
-  }
-
-  /** Footer Next. Supporting Documents keeps a header Next that does not leave the step. */
-  private async clickFooterNext() {
-    const nextButtons = this.page.getByRole('button', { name: /^Next$/ });
-    const count = await nextButtons.count();
-    const next = count > 1 ? nextButtons.last() : nextButtons.first();
-    await next.scrollIntoViewIfNeeded();
-    await expect(next).toBeEnabled({ timeout: 15_000 });
     await next.click({ force: true });
   }
 
