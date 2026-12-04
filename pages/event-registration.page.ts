@@ -188,33 +188,7 @@ export class EventRegistrationPage {
   private async selectParticipant(match: string) {
     const nameSearch = this.page.getByRole('textbox', { name: 'Search All People' });
     const emailSearch = this.page.getByRole('textbox', { name: 'Search Email' });
-    const stepHeading = this.page.getByRole('heading', { name: /Step \d+ - Choose Participants/i });
-
-    for (let load = 1; load <= 3; load++) {
-      await expect(nameSearch).toBeVisible({ timeout: 20_000 });
-      const listed = await this.page
-        .locator('table')
-        .getByRole('link')
-        .first()
-        .waitFor({ state: 'visible', timeout: 15_000 })
-        .then(() => true)
-        .catch(() => false);
-      if (listed) break;
-      console.log(`[Wizard] Choose Participants not loaded, reload ${load}/3`);
-      await this.page.reload({ waitUntil: 'domcontentloaded' });
-      await pause(2_000);
-      await stepHeading.waitFor({ state: 'visible', timeout: 30_000 }).catch(() => undefined);
-    }
-
-    await this.page
-      .waitForResponse(
-        (r) =>
-          /person|people|participant|attendee|member/i.test(r.url()) &&
-          r.request().method() !== 'OPTIONS' &&
-          r.status() < 500,
-        { timeout: 30_000 },
-      )
-      .catch(() => undefined);
+    await this.waitForParticipantListReady();
     const escapedMatch = match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const listedPerson = this.page
       .locator('table')
@@ -274,6 +248,50 @@ export class EventRegistrationPage {
     await expect(
       this.page.getByRole('button', { name: /View Selected Participant\(s\):\s*[1-9]/i }),
     ).toBeVisible({ timeout: 20_000 });
+  }
+
+  /** Attendee grid can render rows before name links; do not reload once the step has advanced. */
+  private async waitForParticipantListReady() {
+    const stepHeading = this.page.getByRole('heading', { name: /Step \d+ - Choose Participants/i });
+    const nameSearch = this.page.getByRole('textbox', { name: 'Search All People' });
+    const listPopulated = async () => {
+      if (await this.page.getByRole('heading', { name: 'No attendees found' }).isVisible().catch(() => false)) {
+        return true;
+      }
+      if ((await this.page.locator('table').getByRole('link').count()) > 0) {
+        return true;
+      }
+      if ((await this.page.locator('table tbody tr').count()) > 0) {
+        return true;
+      }
+      return false;
+    };
+
+    for (let load = 1; load <= 3; load++) {
+      if (!(await stepHeading.isVisible().catch(() => false))) {
+        return;
+      }
+      await expect(nameSearch).toBeVisible({ timeout: 20_000 });
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+      await this.page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => undefined);
+
+      const ready = await expect
+        .poll(listPopulated, { timeout: 25_000, intervals: [500, 1000, 2000] })
+        .toBe(true)
+        .then(() => true)
+        .catch(() => false);
+      if (ready) {
+        return;
+      }
+
+      console.log(`[Wizard] Choose Participants not loaded, reload ${load}/3`);
+      if (!(await stepHeading.isVisible().catch(() => false))) {
+        return;
+      }
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+      await pause(2_000);
+      await stepHeading.waitFor({ state: 'visible', timeout: 30_000 }).catch(() => undefined);
+    }
   }
 
   private async checkFirstPersonRow(match: string): Promise<boolean> {
@@ -636,31 +654,51 @@ export class EventRegistrationPage {
 
     await registerSubmit.click();
     await submitting.waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
-    // approval-status keeps this dialog up until the server finishes, then redirects.
-    await submitting.waitFor({ state: 'hidden', timeout: 180_000 }).catch(() => undefined);
-    await this.waitForRegistrationDetailUrl();
+    await this.waitForRegistrationDetailUrl(180_000);
   }
 
   /**
    * Detail opens via router pushState (e.g. .../group?openPayment=true). waitForURL misses that.
+   * Poll URL and "Complete" together; do not block on the submitting overlay after success.
    * Reload only when the URL still is not detail — never reload an open payment/detail view.
    */
-  private async waitForRegistrationDetailUrl() {
+  private async waitForRegistrationDetailUrl(overallTimeoutMs = 180_000) {
     const matchesDetail = () => this.registrationDetailUrlPattern().test(this.page.url());
+    const submitting = this.page.getByText(/Submitting your Registration/i);
+    const complete = this.page.getByText('Registration Status: Complete');
 
-    const pollDetailUrl = async (timeoutMs: number) => {
-      await expect.poll(matchesDetail, { timeout: timeoutMs, intervals: [250, 500, 1000, 2000] }).toBe(true);
+    const registrationReady = async () => {
+      if (matchesDetail()) return true;
+      if (await complete.isVisible().catch(() => false)) return true;
+      return false;
+    };
+
+    const pollReady = async (timeoutMs: number) => {
+      await expect.poll(registrationReady, { timeout: timeoutMs, intervals: [250, 500, 1000, 2000] }).toBe(true);
     };
 
     try {
-      await pollDetailUrl(120_000);
+      await pollReady(overallTimeoutMs);
       await this.settleRegistrationDetailAfterRedirect();
       return;
     } catch {
-      if (matchesDetail()) {
+      if (await registrationReady()) {
         await this.settleRegistrationDetailAfterRedirect();
         return;
       }
+    }
+
+    if (await submitting.isVisible().catch(() => false)) {
+      await submitting.waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+      if (await registrationReady()) {
+        await this.settleRegistrationDetailAfterRedirect();
+        return;
+      }
+    }
+
+    if (matchesDetail() || (await complete.isVisible().catch(() => false))) {
+      await this.settleRegistrationDetailAfterRedirect();
+      return;
     }
 
     console.log('[Registration] detail URL not reached after submit — reload', this.page.url());
@@ -670,7 +708,7 @@ export class EventRegistrationPage {
     await this.page.reload({ waitUntil: 'domcontentloaded' });
     await pause(2_000);
 
-    await pollDetailUrl(90_000);
+    await pollReady(90_000);
     await this.settleRegistrationDetailAfterRedirect();
   }
 
@@ -743,6 +781,8 @@ export class EventRegistrationPage {
         (await peopleSearch.waitFor({ state: 'visible', timeout: 12_000 }).then(() => true).catch(() => false));
       if (searchReady) return;
       console.log(`[Wizard] Choose Participants page not loaded, reload ${attempt}/3`);
+      if (!(await heading.isVisible().catch(() => false))) return;
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
       await this.page.reload({ waitUntil: 'domcontentloaded' });
       await pause(2_000);
     }

@@ -72,7 +72,7 @@ export class EventsPage {
     eventUrl = this.page.url();
     eventId = (eventUrl.match(/\/pages\/events\/([0-9a-f-]+)/i) || [])[1] || eventId;
 
-    await this.expectCreated(options);
+    await this.expectCreated({ ...options, eventId });
 
     const saved = {
       eventId,
@@ -177,7 +177,7 @@ export class EventsPage {
     const detailUrl = new URL(`/pages/events/${eventId}/general`, this.page.url()).href;
     await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
 
-    if (await this.page.getByText(eventName, { exact: true }).first().isVisible({ timeout: 20_000 }).catch(() => false)) {
+    if (await this.eventNameIsVisible(eventName)) {
       return;
     }
 
@@ -202,6 +202,62 @@ export class EventsPage {
 
     // Last resort: direct detail URL again after list warm-up.
     await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
+    await this.waitForEventDetailShell();
+  }
+
+  private eventNameInput() {
+    return this.page.getByRole('textbox', { name: 'Enter Name' });
+  }
+
+  private eventDetailShell() {
+    return this.page
+      .getByText('Event Detail', { exact: true })
+      .or(this.page.getByText('General', { exact: true }))
+      .first();
+  }
+
+  private async waitForEventDetailShell() {
+    await this.eventDetailShell().waitFor({ state: 'visible', timeout: 30_000 }).catch(() => undefined);
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+  }
+
+  /** General tab shows the title in "Enter Name", not always as static text. */
+  private async eventNameIsVisible(eventName: string) {
+    const label = this.page.getByText(eventName, { exact: true }).first();
+    if (await label.isVisible().catch(() => false)) {
+      return true;
+    }
+    const input = this.eventNameInput();
+    if (!(await input.isVisible({ timeout: 5_000 }).catch(() => false))) {
+      return false;
+    }
+    const value = await input.inputValue().catch(() => '');
+    return value === eventName;
+  }
+
+  private async waitForEventNameOnDetail(eventName: string, eventId?: string) {
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await this.waitForEventDetailShell();
+      if (await this.eventNameIsVisible(eventName)) {
+        return;
+      }
+      console.log(`[Event detail] name not painted — retry ${attempt}/4`, this.page.url());
+      if (eventId) {
+        await this.page.goto(new URL(`/pages/events/${eventId}/general`, this.page.url()).href, {
+          waitUntil: 'domcontentloaded',
+        });
+      } else {
+        await this.page.reload({ waitUntil: 'domcontentloaded' });
+      }
+      await pause(2_000);
+    }
+
+    const input = this.eventNameInput();
+    if (await input.isVisible({ timeout: 10_000 }).catch(() => false)) {
+      await expect(input).toHaveValue(eventName, { timeout: 20_000 });
+      return;
+    }
+    await expect(this.page.getByText(eventName, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
   }
 
   /** Recording: open Select and check the event-type radio. Do not type in the filter. */
@@ -217,10 +273,9 @@ export class EventsPage {
     name: string;
     eventTypeName: string;
     scheduleDate: Date;
+    eventId?: string;
   }) {
-    await expect(this.page.getByText(options.name, { exact: true }).first()).toBeVisible({
-      timeout: 60_000,
-    });
+    await this.waitForEventNameOnDetail(options.name, options.eventId);
 
     await expect(this.page.getByText(options.eventTypeName, { exact: true }).first()).toBeVisible({
       timeout: 20_000,
