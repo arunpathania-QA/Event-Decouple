@@ -632,14 +632,59 @@ export class EventRegistrationPage {
     const registerSubmit = this.page.getByRole('button', { name: 'Register' }).last();
     await expect(registerSubmit).toBeEnabled({ timeout: 45_000 });
 
-    const detail = /\/pages\/events\/registration-detail\//i;
     const submitting = this.page.getByText(/Submitting your Registration/i);
 
     await registerSubmit.click();
     await submitting.waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
     // approval-status keeps this dialog up until the server finishes, then redirects.
     await submitting.waitFor({ state: 'hidden', timeout: 180_000 }).catch(() => undefined);
-    await expect(this.page).toHaveURL(detail, { timeout: 60_000 });
+    await this.waitForRegistrationDetailUrl();
+  }
+
+  /**
+   * Detail opens via router pushState (e.g. .../group?openPayment=true). waitForURL misses that.
+   * Reload only when the URL still is not detail — never reload an open payment/detail view.
+   */
+  private async waitForRegistrationDetailUrl() {
+    const matchesDetail = () => this.registrationDetailUrlPattern().test(this.page.url());
+
+    const pollDetailUrl = async (timeoutMs: number) => {
+      await expect.poll(matchesDetail, { timeout: timeoutMs, intervals: [250, 500, 1000, 2000] }).toBe(true);
+    };
+
+    try {
+      await pollDetailUrl(120_000);
+      await this.settleRegistrationDetailAfterRedirect();
+      return;
+    } catch {
+      if (matchesDetail()) {
+        await this.settleRegistrationDetailAfterRedirect();
+        return;
+      }
+    }
+
+    console.log('[Registration] detail URL not reached after submit — reload', this.page.url());
+    if (this.page.isClosed()) {
+      throw new Error('Browser page closed before registration detail could be confirmed.');
+    }
+    await this.page.reload({ waitUntil: 'domcontentloaded' });
+    await pause(2_000);
+
+    await pollDetailUrl(90_000);
+    await this.settleRegistrationDetailAfterRedirect();
+  }
+
+  private registrationDetailUrlPattern() {
+    return /\/pages\/events\/registration-detail\/[0-9a-f-]+/i;
+  }
+
+  private async settleRegistrationDetailAfterRedirect() {
+    await this.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+    if (/openPayment=true/i.test(this.page.url())) {
+      console.log('[Registration] landed on detail with payment UI — dismiss overlays, no reload');
+      await this.dismissOpenOverlays();
+      await pause(1_000);
+    }
   }
 
   private async expectStep(name: RegExp | string) {
