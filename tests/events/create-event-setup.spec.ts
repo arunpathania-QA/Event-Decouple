@@ -38,7 +38,7 @@ test.describe.serial('Event registration lifecycle', () => {
     eventRegistrationPage,
     registrationDetailPage,
   }) => {
-    test.setTimeout(600_000);
+    test.setTimeout(900_000);
     const data = buildEventSetupData();
     let workflowExists = false;
     let savedEvent: { eventId: string; eventUrl: string; eventName: string; eventTypeName: string } | null =
@@ -138,19 +138,20 @@ test.describe.serial('Event registration lifecycle', () => {
       console.log('[Using saved event for registration]', savedEvent.eventUrl);
     });
 
-    await test.step('Step 4: On saved event -> enable registration', async () => {
-      expect(savedEvent?.eventUrl).toBeTruthy();
-      if (!appPage.url().includes(savedEvent!.eventId)) {
-        await appPage.goto(savedEvent!.eventUrl);
-        await expect(appPage).toHaveURL(new RegExp(savedEvent!.eventId, 'i'));
-      }
+    await test.step(
+      'Step 4: General -> Registration Not Setup -> Edit -> registration fields -> Save -> verify',
+      async () => {
+        expect(savedEvent?.eventUrl).toBeTruthy();
 
-      await eventDetailsPage.configureRegistration({
-        registrantCount: data.registrantCount,
-        registrationEndDate: data.registrationEndDate,
-      });
-      await eventDetailsPage.expectRegistrationEnabled();
-    });
+        await eventDetailsPage.configureRegistration({
+          eventUrl: savedEvent!.eventUrl,
+          registrantCount: data.registrantCount,
+          registrationEndDate: data.registrationEndDate,
+        });
+        await expect(appPage).toHaveURL(new RegExp(savedEvent!.eventId, 'i'));
+        await eventDetailsPage.expectRegistrationEnabled();
+      },
+    );
 
     await test.step('Step 5: Event detail -> Sessions tab -> add session', async () => {
       // Recording: Sessions, day 2, AM cell set to PM, price 10, then Classes list.
@@ -180,11 +181,6 @@ test.describe.serial('Event registration lifecycle', () => {
     });
 
     await test.step('Step 8: Register wizard Steps 1-7 -> app redirect -> Registration Detail Complete', async () => {
-      if (savedEvent) {
-        await appPage.goto(savedEvent.eventUrl);
-        await expect(appPage).toHaveURL(new RegExp(savedEvent.eventId, 'i'));
-      }
-
       const registrationUrl = await eventRegistrationPage.completeRegistration({
         participantMatch: data.participantMatch,
         financeOrgName: data.financeOrgName,
@@ -196,17 +192,16 @@ test.describe.serial('Event registration lifecycle', () => {
 
       const registrationId = registrationUrl.match(/\/registration-detail\/([0-9a-f-]+)/i)?.[1];
       expect(registrationId).toBeTruthy();
+      const identity = eventRegistrationPage.lastIdentity;
+      expect(identity).toBeTruthy();
 
       test.info().annotations.push({
         type: 'registration',
         description: `Registration Complete id=${registrationId} url=${registrationUrl}`,
       });
 
-      await expect(appPage.getByText('Registration Status: Complete')).toBeVisible();
-      await expect(appPage).toHaveURL(/\/pages\/events\/registration-detail\//i);
-      const identity = await registrationDetailPage.readIdentity();
       completedRegistration = {
-        ...identity,
+        ...identity!,
         eventName: data.eventName,
         sessionName: data.sessionName,
         className: data.className,

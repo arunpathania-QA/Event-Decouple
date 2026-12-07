@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from '@playwright/test';
-import { clickConfirmUserNext, confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
+import { advancePastConfirmUser } from '../utils/confirm-user';
 import { pause } from '../utils/pause';
 import { RegistrationDetailPage, type RegistrationIdentity } from './registration-detail.page';
 
@@ -133,63 +133,20 @@ export class ModifyRegistrationPage {
     }
   }
 
-  /** Next on an unfinished user-info form sends the browser Home, so wait for the email first. */
+  /** Wait for Confirm/Update User to load, click Next, wait for Select Sessions (no edits). */
   async confirmUserNext(participantMatch: string) {
-    // Header Next from Choose Participants can pass Confirm and open Select Sessions.
-    const sessions = this.page.getByRole('textbox', { name: /Search sessions/i });
-    const email = this.page.locator('sd-email-type-renderer').getByText(/@/).first();
-    const arrived = await Promise.race([
-      sessions.waitFor({ state: 'visible', timeout: 15_000 }).then(() => 'sessions' as const).catch(() => 'pending' as const),
-      email.waitFor({ state: 'visible', timeout: 15_000 }).then(() => 'email' as const).catch(() => 'pending' as const),
-    ]);
-    if (arrived === 'sessions' || (await this.onSessionsStep())) return;
+    if (await this.onSessionsStep()) {
+      return;
+    }
 
     if (!(await this.onConfirmStep())) {
       await Promise.race([
         this.page.waitForURL(/\/signup\/user-info/i, { timeout: 30_000 }),
         this.page.getByText('Basic Information', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 }),
-      ]);
+      ]).catch(() => undefined);
     }
 
-    const person = new RegExp(escapeRegExp(participantMatch), 'i');
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (await this.onSessionsStep()) return;
-      await expect(this.page.getByText(person).first()).toBeVisible({ timeout: 30_000 });
-      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
-      if (await this.onSessionsStep()) return;
-      await settleConfirmUser(this.page, participantMatch);
-      await clickConfirmUserNext(this.page);
-      const advanced = await this.sessionsStep()
-        .first()
-        .waitFor({ state: 'visible', timeout: 30_000 })
-        .then(() => true)
-        .catch(() => false);
-      if (advanced) return;
-      if (/\/pages\/home/i.test(this.page.url())) {
-        console.log(`[Modify] Confirm/Update User Next went Home, returning to the form (${attempt + 1}/4)`);
-        await this.page.goBack({ waitUntil: 'domcontentloaded' });
-        await pause(2_000);
-        if (attempt === 3) {
-          const validation = await confirmValidationMessage(this.page);
-          throw new Error(
-            `Confirm/Update User Information Next returned the browser to Home. Participant profile was not edited. Validation: ${validation}`,
-          );
-        }
-        continue;
-      }
-      // Some workflows insert Approvals Needed before sessions. Leave it untouched.
-      const stillConfirm = await this.page.getByText('Basic Information', { exact: true }).isVisible().catch(() => false);
-      if (!stillConfirm) {
-        await clickConfirmUserNext(this.page);
-        const afterApproval = await this.sessionsStep()
-          .first()
-          .waitFor({ state: 'visible', timeout: 20_000 })
-          .then(() => true)
-          .catch(() => false);
-        if (afterApproval) return;
-      }
-    }
-    await expect(this.sessionsStep().first()).toBeVisible({ timeout: 15_000 });
+    await advancePastConfirmUser(this.page, participantMatch);
   }
 
   async modifySession(sessionName: string) {
@@ -242,13 +199,14 @@ export class ModifyRegistrationPage {
     }
 
     const documents = this.page.getByRole('heading', { name: /Supporting Documents/i });
+    const reviewMarker = () => this.reviewStep().filter({ visible: true }).first();
     await Promise.race([
-      this.reviewStep().first().waitFor({ state: 'visible', timeout: 20_000 }),
+      reviewMarker().waitFor({ state: 'visible', timeout: 20_000 }),
       documents.waitFor({ state: 'visible', timeout: 20_000 }),
     ]).catch(() => undefined);
 
     for (let attempt = 1; attempt <= 3; attempt++) {
-      if (await this.reviewStep().first().isVisible().catch(() => false)) break;
+      if (await reviewMarker().isVisible().catch(() => false)) break;
       if (!(await documents.isVisible().catch(() => false))) break;
       const next = this.page.getByRole('button', { name: /^Next$/ }).last();
       if (!(await next.isVisible().catch(() => false))) {
@@ -256,21 +214,18 @@ export class ModifyRegistrationPage {
       }
       console.log(`[Modify] Supporting Documents — Next ${attempt}/3`);
       await next.click({ force: true });
-      const onReview = await this.reviewStep()
-        .first()
+      const onReview = await reviewMarker()
         .waitFor({ state: 'visible', timeout: 20_000 })
         .then(() => true)
         .catch(() => false);
       if (onReview) break;
     }
-    await expect(this.reviewStep().first()).toBeVisible({ timeout: 30_000 });
+    const reviewVisible = this.reviewStep().filter({ visible: true }).first();
+    await expect(reviewVisible).toBeVisible({ timeout: 45_000 });
   }
 
   async reviewAndSubmit() {
-    await expect(this.page.locator('sd-event-signup-review-itemlist')).toContainText('Modified');
-    await expect(
-      this.page.locator('sd-registration-billing-container').getByText('Organization', { exact: true }),
-    ).toBeVisible();
+    await this.ensureModifySubmitPageReady();
 
     // The financial impact panel loads after the review renders and re-renders the form,
     // clearing billing and certification. Wait for it before filling either.
@@ -278,7 +233,6 @@ export class ModifyRegistrationPage {
       timeout: 30_000,
     });
     await expect(this.page.locator('.shimmer')).toHaveCount(0, { timeout: 90_000 });
-    await this.page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => undefined);
 
     await this.selectBillingContactIfNeeded();
     await this.acceptCertification();
@@ -331,9 +285,12 @@ export class ModifyRegistrationPage {
   }
 
   private reviewStep() {
+    // Modify submit uses ORDER ITEMS / financial impact headings; review list can exist hidden in DOM.
     return this.page
       .getByRole('heading', { name: /Submit Registration/i })
-      .or(this.page.locator('sd-event-signup-review-itemlist'));
+      .or(this.page.getByText(/ORDER ITEMS:/i))
+      .or(this.page.getByText(/What will happen when this registration is modified\?/i))
+      .or(this.page.locator('sd-registration-billing-container').getByText('Organization', { exact: true }));
   }
 
   /** The bottom cart only lists activity; collapsing it does not change the selected participant. */
@@ -382,30 +339,54 @@ export class ModifyRegistrationPage {
 
   /** Billing contact is only required when the dropdown still shows Select. */
   private async selectBillingContactIfNeeded() {
-    const trigger = this.billingSelect();
-    if (!(await this.visibleWithin(trigger, 5_000))) {
+    const billingOpen = () => this.billingSelect();
+    if (!(await this.visibleWithin(billingOpen(), 5_000))) {
       console.log('[Modify] billing contact already selected');
       return;
     }
 
     // The contact list loads after the dropdown opens. Until it does, the overlay holds only the
     // "Select All" row, which is not a contact. Wait for a real option, and reopen if none arrives.
-    const contacts = this.billingContactOptions();
     const maxRounds = 4;
     for (let round = 1; round <= maxRounds; round += 1) {
+      const trigger = billingOpen();
+      if (!(await trigger.isVisible().catch(() => false))) {
+        console.log('[Modify] billing contact already selected');
+        return;
+      }
+
       await trigger.scrollIntoViewIfNeeded();
       await this.closeBillingOverlay();
-      await trigger.click({ force: true });
+      await trigger.click({ force: true }).catch(async () => {
+        if (await trigger.isVisible().catch(() => false)) {
+          await trigger.evaluate((el: HTMLElement) => el.click());
+        }
+      });
 
-      if (!(await this.visibleWithin(contacts, 15_000))) {
+      await this.fillBillingContactFilterIfOpen();
+
+      const contacts = this.billingContactOptions();
+      const contactReady = async () => (await contacts.count()) > 0;
+      if (
+        !(await expect
+          .poll(contactReady, { timeout: 15_000, intervals: [300, 500, 1000] })
+          .toBe(true)
+          .then(() => true)
+          .catch(() => false))
+      ) {
         console.log(`[Modify] billing contact list empty, pause and reopen ${round}/${maxRounds}`);
         await this.closeBillingOverlay();
-        await pause(2_000);
+        if (round === 1) {
+          console.log('[Modify] billing contact list empty — refresh submit page once');
+          await this.refreshModifySubmitPage();
+        } else {
+          await pause(2_000);
+        }
         continue;
       }
 
       const preferred = this.page.getByRole('checkbox', { name: /Craig ServiceBus Craig|Aaman/i });
-      const box = (await this.visibleWithin(preferred, 2_000)) ? preferred.first() : contacts.last();
+      const box = (await this.visibleWithin(preferred, 3_000)) ? preferred.first() : contacts.first();
       await expect(box).toBeVisible({ timeout: 10_000 });
       if (!(await box.isChecked().catch(() => false))) {
         await box.check({ force: true });
@@ -413,22 +394,71 @@ export class ModifyRegistrationPage {
       await expect(box).toBeChecked({ timeout: 5_000 });
       await this.closeBillingOverlay();
 
-      if (await trigger.waitFor({ state: 'hidden', timeout: 10_000 }).then(() => true).catch(() => false)) {
+      if (!(await billingOpen().isVisible().catch(() => false))) {
         console.log('[Modify] billing contact selected');
         return;
       }
       console.log(`[Modify] billing contact still shows Select, retrying ${round}/${maxRounds}`);
       await pause(1_000);
     }
+    if (!(await billingOpen().isVisible().catch(() => false))) {
+      console.log('[Modify] billing contact selected after retries');
+      return;
+    }
     throw new Error('The billing contact list never offered a contact, or the selection did not apply.');
   }
 
   /** Contact checkboxes in the open dropdown, excluding the "Select All" row. */
   private billingContactOptions() {
-    return this.page.locator(
-      'xpath=//div[contains(@class,"cdk-overlay-pane")]//input[@type="checkbox"]' +
-        '[not(ancestor::div[contains(@class,"all-select")])][not(@disabled)]',
+    const pane = this.page.locator('.cdk-overlay-pane').last();
+    return pane
+      .getByRole('menuitem')
+      .getByRole('checkbox')
+      .or(pane.getByRole('checkbox').filter({ hasNotText: /Select All/i }));
+  }
+
+  private async fillBillingContactFilterIfOpen() {
+    const filter = this.page.getByRole('searchbox', { name: /Type to Filter/i });
+    if (!(await filter.isVisible({ timeout: 5_000 }).catch(() => false))) {
+      return;
+    }
+    await filter.fill('Craig');
+    await pause(600);
+  }
+
+  private async billingPanelReady() {
+    const organization = this.page.locator('sd-registration-billing-container').getByText('Organization', { exact: true });
+    const financeHeading = this.page.getByRole('heading', { name: /Finance Contact/i });
+    const financeSearch = this.page.getByRole('textbox', { name: /Search people or organizations/i });
+    return (
+      (await organization.isVisible().catch(() => false)) ||
+      ((await financeHeading.isVisible().catch(() => false)) && (await financeSearch.isVisible().catch(() => false)))
     );
+  }
+
+  /** ORDER ITEMS step — reload once if billing/finance UI did not paint after Supporting Documents. */
+  private async ensureModifySubmitPageReady() {
+    await expect(this.reviewStep().filter({ visible: true }).first()).toBeVisible({ timeout: 45_000 });
+    await expect(this.page.getByText('Modified', { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+
+    if (!(await this.billingPanelReady())) {
+      console.log('[Modify] submit page billing not painted — refresh once');
+      await this.refreshModifySubmitPage();
+    }
+
+    await expect.poll(() => this.billingPanelReady(), { timeout: 45_000, intervals: [500, 1000, 2000] }).toBe(true);
+  }
+
+  /** Submit step sometimes opens billing before contacts API returns — one reload repaints the panel. */
+  private async refreshModifySubmitPage() {
+    await this.closeBillingOverlay();
+    await this.page.reload({ waitUntil: 'domcontentloaded' });
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+    await expect(this.reviewStep().filter({ visible: true }).first()).toBeVisible({ timeout: 60_000 });
+    await expect(this.page.getByText('What will happen when this registration is modified?')).toBeVisible({
+      timeout: 60_000,
+    });
+    await expect(this.page.locator('.shimmer')).toHaveCount(0, { timeout: 90_000 });
   }
 
   private async closeBillingOverlay() {

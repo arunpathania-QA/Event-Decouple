@@ -27,9 +27,17 @@ export class RegistrationDetailPage {
   }
 
   async expectComplete() {
-    await expect(this.page).toHaveURL(/\/pages\/events\/registration-detail\/[0-9a-f-]+/i, { timeout: 30_000 });
-    await expect(this.header()).toBeVisible({ timeout: 30_000 });
-    await expect(this.page.getByText('Registration Status: Complete')).toBeVisible({ timeout: 45_000 });
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+    // Detail can load via pushState with payment query; status text is enough before header paints.
+    const status = this.page.getByText('Registration Status: Complete');
+    const onDetail =
+      /\/pages\/events\/registration-detail\/[0-9a-f-]+/i.test(this.page.url()) ||
+      (await status.isVisible().catch(() => false));
+    if (!onDetail) {
+      await expect(this.page).toHaveURL(/\/pages\/events\/registration-detail\/[0-9a-f-]+/i, { timeout: 30_000 });
+    }
+    await expect(status).toBeVisible({ timeout: 30_000 });
+    await expect(this.header()).toBeVisible({ timeout: 20_000 });
   }
 
   async readIdentity(): Promise<RegistrationIdentity> {

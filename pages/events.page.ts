@@ -6,12 +6,33 @@ export class EventsPage {
   constructor(private readonly page: Page) {}
 
   async openAddEvent() {
-    const addEvent = this.page.getByRole('button', { name: /Add Event/i });
-    // The Angular shell sometimes paints a blank page. Reload so the list renders.
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      if (await addEvent.isVisible({ timeout: 20_000 }).catch(() => false)) break;
-      await this.page.reload({ waitUntil: 'domcontentloaded' });
+    const addEvent = this.page
+      .getByRole('button', { name: /Add Event/i })
+      .or(this.page.locator('a, button').filter({ hasText: /^Add Event$/i }))
+      .first();
+    const listSearch = this.page.getByRole('textbox', { name: 'Search Events' });
+
+    if (!/\/pages\/events\/list/i.test(this.page.url())) {
+      await this.page.goto(new URL('/pages/events/list', this.page.url()).href, { waitUntil: 'domcontentloaded' });
     }
+
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      await listSearch.waitFor({ state: 'visible', timeout: 20_000 }).catch(() => undefined);
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 45_000 }).catch(() => undefined);
+      const ready = await addEvent.waitFor({ state: 'visible', timeout: 18_000 }).then(() => true).catch(() => false);
+      if (ready) {
+        await expect(addEvent).toBeEnabled({ timeout: 20_000 });
+        await addEvent.click({ force: true }).catch(async () => {
+          await addEvent.evaluate((el: HTMLElement) => el.click());
+        });
+        return;
+      }
+      console.log(`[Events list] Add Event not ready — reload ${attempt}/6`);
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+      await pause(2_000);
+    }
+
+    await expect(addEvent).toBeVisible({ timeout: 25_000 });
     await addEvent.click();
   }
 
@@ -39,38 +60,14 @@ export class EventsPage {
       await save.click();
     }
     await expect(saveContinue).toBeVisible({ timeout: 20_000 });
+    await expect(saveContinue).toBeEnabled({ timeout: 20_000 });
     await saveContinue.scrollIntoViewIfNeeded();
     await saveContinue.click().catch(async () => {
       await saveContinue.evaluate((el: HTMLElement) => el.click());
     });
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
 
-    const onDetail = await this.page
-      .waitForURL(/\/pages\/events\/[0-9a-f-]{8,}/i, { timeout: 45_000 })
-      .then(() => true)
-      .catch(() => false);
-
-    let eventUrl = this.page.url();
-    let eventId = (eventUrl.match(/\/pages\/events\/([0-9a-f-]{8,})/i) || [])[1] || '';
-    if (!eventId && (await this.page.getByText(options.name, { exact: true }).first().isVisible().catch(() => false))) {
-      await this.page
-        .waitForURL(/\/pages\/events\/[0-9a-f-]{8,}/i, { timeout: 15_000 })
-        .catch(() => undefined);
-      eventUrl = this.page.url();
-      eventId = (eventUrl.match(/\/pages\/events\/([0-9a-f-]{8,})/i) || [])[1] || '';
-    }
-    if (!onDetail || !eventId) {
-      console.log('[Event save] detail URL missing, opening from list', eventUrl);
-      eventId = await this.openCreatedEventFromList(options.name);
-      eventUrl = this.page.url();
-    }
-    if (!eventId) {
-      throw new Error(`Event save did not produce an event id. url=${eventUrl}`);
-    }
-
-    // Support tenant can leave Event Detail spinning after Save & Continue.
-    await this.openEventDetail(eventId, options.name);
-    eventUrl = this.page.url();
-    eventId = (eventUrl.match(/\/pages\/events\/([0-9a-f-]+)/i) || [])[1] || eventId;
+    const { eventId, eventUrl } = await this.waitForEventSaveComplete(options.name);
 
     await this.expectCreated({ ...options, eventId });
 
@@ -117,7 +114,51 @@ export class EventsPage {
     const dialogSave = dialog.getByRole('button', { name: 'Save', exact: true });
     await expect(dialogSave).toBeEnabled({ timeout: 10_000 });
     await dialogSave.click();
-    await expect(dialog).toBeHidden({ timeout: 10_000 });
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
+  }
+
+  private eventIdFromUrl() {
+    return (this.page.url().match(/\/pages\/events\/([0-9a-f-]{8,})/i) || [])[1] || '';
+  }
+
+  /** Stay on the add-event flow until Save & Continue finishes and the general tab shows the name. */
+  private async waitForEventSaveComplete(eventName: string): Promise<{ eventId: string; eventUrl: string }> {
+    await expect
+      .poll(
+        () => {
+          if (this.eventIdFromUrl()) {
+            return true;
+          }
+          return /\/pages\/events\/list/i.test(this.page.url());
+        },
+        { timeout: 75_000, intervals: [500, 1000, 2000] },
+      )
+      .toBe(true);
+
+    let eventId = this.eventIdFromUrl();
+    if (!eventId) {
+      await expect
+        .poll(() => this.eventIdFromUrl(), { timeout: 30_000, intervals: [500, 1000, 2000] })
+        .toMatch(/[0-9a-f-]{8,}/i)
+        .catch(() => undefined);
+      eventId = this.eventIdFromUrl();
+    }
+    if (!eventId) {
+      console.log('[Event save] detail URL missing, opening from list', this.page.url());
+      eventId = await this.openCreatedEventFromList(eventName);
+    }
+    if (!eventId) {
+      throw new Error(`Event save did not produce an event id. url=${this.page.url()}`);
+    }
+
+    const detailUrl = new URL(`/pages/events/${eventId}/general`, this.page.url()).href;
+    if (!new RegExp(eventId, 'i').test(this.page.url()) || !/\/general/i.test(this.page.url())) {
+      await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
+    }
+
+    await this.waitForEventNameOnDetail(eventName, eventId);
+    return { eventId, eventUrl: this.page.url() };
   }
 
   /** Save & Continue can land on All Events. Search the new name and open its detail link. */
@@ -126,36 +167,79 @@ export class EventsPage {
     if (detailId()) {
       return detailId();
     }
-    if (!/\/pages\/events\/list/i.test(this.page.url())) {
-      await this.page.goto(new URL('/pages/events/list', this.page.url()).href, {
-        waitUntil: 'domcontentloaded',
-      });
-    }
+    await this.ensureEventsListPage();
 
     const search = this.page.getByRole('textbox', { name: 'Search Events' });
     await expect(search).toBeVisible({ timeout: 20_000 });
     if (detailId()) {
       return detailId();
     }
-    await search.fill(eventName);
-    await search.press('Enter');
-    await pause(1_500);
+    const link = () =>
+      this.page
+        .getByRole('link', { name: eventName, exact: true })
+        .or(this.page.getByRole('link', { name: eventName }))
+        .or(this.page.getByRole('link').filter({ hasText: eventName.slice(0, 28) }))
+        .first();
 
-    const link = this.page
-      .getByRole('link', { name: eventName, exact: true })
-      .or(this.page.getByRole('link', { name: eventName }))
-      .first();
-    if (!(await link.isVisible().catch(() => false))) {
-      await pause(3_000);
-      if (detailId()) {
-        return detailId();
-      }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await search.fill('');
+      await search.fill(eventName);
       await search.press('Enter');
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+      if (detailId()) return detailId();
+      if (
+        await expect
+          .poll(() => link().isVisible(), { timeout: 60_000, intervals: [500, 1000, 2000, 3000] })
+          .toBe(true)
+          .then(() => true)
+          .catch(() => false)
+      ) {
+        break;
+      }
+      console.log(`[Event save] event not in list yet — reopen list ${attempt}/3`);
+      await this.ensureEventsListPage();
+      await expect(search).toBeVisible({ timeout: 45_000 });
     }
-    await expect(link).toBeVisible({ timeout: 30_000 });
-    await link.click();
+    await expect(link()).toBeVisible({ timeout: 30_000 });
+    const linkLocator = link();
+    await linkLocator.click();
     await expect(this.page).toHaveURL(/\/pages\/events\/[0-9a-f-]+/i, { timeout: 45_000 });
-    return (this.page.url().match(/\/pages\/events\/([0-9a-f-]+)/i) || [])[1] || '';
+    const eventId = (this.page.url().match(/\/pages\/events\/([0-9a-f-]+)/i) || [])[1] || '';
+    if (eventId && !/\/general/i.test(this.page.url())) {
+      await this.page.goto(new URL(`/pages/events/${eventId}/general`, this.page.url()).href, {
+        waitUntil: 'domcontentloaded',
+        timeout: 90_000,
+      });
+    }
+    return eventId;
+  }
+
+  /** Save & Continue can abort an in-flight list navigation — reload when already on list. */
+  private async ensureEventsListPage() {
+    const listUrl = new URL('/pages/events/list', this.page.url()).href;
+    const search = this.page.getByRole('textbox', { name: 'Search Events' });
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        if (/\/pages\/events\/list/i.test(this.page.url())) {
+          await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 90_000 });
+        } else {
+          await this.page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 90_000 });
+        }
+        await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+        if (await search.isVisible({ timeout: 20_000 }).catch(() => false)) {
+          return;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (attempt === 3 || !/ERR_ABORTED|net::/i.test(message)) {
+          throw error;
+        }
+        console.log(`[Event save] events list navigation interrupted, retry ${attempt}/3`);
+        await pause(1_500);
+      }
+    }
+    await expect(search).toBeVisible({ timeout: 30_000 });
   }
 
   private async enableAddClasses() {
@@ -171,38 +255,6 @@ export class EventsPage {
     if (await toggle.count()) {
       await toggle.evaluate((el: HTMLElement) => el.click());
     }
-  }
-
-  private async openEventDetail(eventId: string, eventName: string) {
-    const detailUrl = new URL(`/pages/events/${eventId}/general`, this.page.url()).href;
-    await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
-
-    if (await this.eventNameIsVisible(eventName)) {
-      return;
-    }
-
-    // Recovery: open from All Events list (avoids stuck spinner shell after Save & Continue).
-    await this.page.goto('/pages/events/list', { waitUntil: 'domcontentloaded' });
-    const search = this.page
-      .getByRole('textbox', { name: /search/i })
-      .or(this.page.locator('input[placeholder*="Search" i]'))
-      .first();
-    if (await search.isVisible({ timeout: 10_000 }).catch(() => false)) {
-      await search.fill(eventName);
-      await search.press('Enter').catch(() => undefined);
-      await pause(1_500);
-    }
-
-    const link = this.page.getByRole('link', { name: eventName, exact: true }).first();
-    if (await link.isVisible({ timeout: 20_000 }).catch(() => false)) {
-      await link.click();
-      await expect(this.page).toHaveURL(new RegExp(eventId, 'i'), { timeout: 45_000 });
-      return;
-    }
-
-    // Last resort: direct detail URL again after list warm-up.
-    await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
-    await this.waitForEventDetailShell();
   }
 
   private eventNameInput() {
@@ -223,41 +275,43 @@ export class EventsPage {
 
   /** General tab shows the title in "Enter Name", not always as static text. */
   private async eventNameIsVisible(eventName: string) {
-    const label = this.page.getByText(eventName, { exact: true }).first();
-    if (await label.isVisible().catch(() => false)) {
+    if (await this.page.getByText(eventName, { exact: true }).first().isVisible().catch(() => false)) {
       return true;
     }
     const input = this.eventNameInput();
-    if (!(await input.isVisible({ timeout: 5_000 }).catch(() => false))) {
+    if (!(await input.isVisible({ timeout: 3_000 }).catch(() => false))) {
       return false;
     }
-    const value = await input.inputValue().catch(() => '');
+    const value = (await input.inputValue().catch(() => '')).trim();
     return value === eventName;
   }
 
   private async waitForEventNameOnDetail(eventName: string, eventId?: string) {
-    for (let attempt = 1; attempt <= 4; attempt++) {
+    const detailUrl =
+      eventId != null ? new URL(`/pages/events/${eventId}/general`, this.page.url()).href : undefined;
+
+    for (let round = 1; round <= 2; round++) {
       await this.waitForEventDetailShell();
-      if (await this.eventNameIsVisible(eventName)) {
+      const ready = await expect
+        .poll(() => this.eventNameIsVisible(eventName), {
+          timeout: round === 1 ? 90_000 : 60_000,
+          intervals: [500, 1000, 2000],
+        })
+        .toBe(true)
+        .then(() => true)
+        .catch(() => false);
+      if (ready) {
+        console.log('[Event detail] name ready on general tab');
         return;
       }
-      console.log(`[Event detail] name not painted — retry ${attempt}/4`, this.page.url());
-      if (eventId) {
-        await this.page.goto(new URL(`/pages/events/${eventId}/general`, this.page.url()).href, {
-          waitUntil: 'domcontentloaded',
-        });
-      } else {
-        await this.page.reload({ waitUntil: 'domcontentloaded' });
+      if (round === 1 && detailUrl) {
+        console.log('[Event detail] name not ready — reopen general tab', this.page.url());
+        await this.page.goto(detailUrl, { waitUntil: 'domcontentloaded' });
+        await pause(2_000);
       }
-      await pause(2_000);
     }
 
-    const input = this.eventNameInput();
-    if (await input.isVisible({ timeout: 10_000 }).catch(() => false)) {
-      await expect(input).toHaveValue(eventName, { timeout: 20_000 });
-      return;
-    }
-    await expect(this.page.getByText(eventName, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(this.eventNameInput()).toHaveValue(eventName, { timeout: 20_000 });
   }
 
   /** Recording: open Select and check the event-type radio. Do not type in the filter. */
@@ -275,7 +329,11 @@ export class EventsPage {
     scheduleDate: Date;
     eventId?: string;
   }) {
-    await this.waitForEventNameOnDetail(options.name, options.eventId);
+    await expect(this.eventNameInput())
+      .toHaveValue(options.name, { timeout: 15_000 })
+      .catch(async () => {
+        await expect(this.page.getByText(options.name, { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+      });
 
     await expect(this.page.getByText(options.eventTypeName, { exact: true }).first()).toBeVisible({
       timeout: 20_000,

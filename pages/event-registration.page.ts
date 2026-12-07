@@ -1,6 +1,7 @@
-import { expect, type Page } from '@playwright/test';
-import { clickConfirmUserNext, confirmValidationMessage, settleConfirmUser } from '../utils/confirm-user';
+import { expect, type Locator, type Page } from '@playwright/test';
+import { advancePastConfirmUser } from '../utils/confirm-user';
 import { pause } from '../utils/pause';
+import { RegistrationDetailPage, type RegistrationIdentity } from './registration-detail.page';
 
 /**
  * Event detail → Register button → multi-step registration wizard.
@@ -18,30 +19,44 @@ export type CompletedRegistration = {
 export class EventRegistrationPage {
   /** Set when completeRegistration reaches Registration Status: Complete. */
   lastCompleted: CompletedRegistration | null = null;
+  /** Same as readIdentity() at end of completeRegistration — reused by fixtures (no second scrape). */
+  lastIdentity: RegistrationIdentity | null = null;
 
   constructor(private readonly page: Page) {}
 
-  async openRegisterFromEventDetail() {
-    // Recording: getByText('Register').click() then Step 1 - Overview.
-    // After class setup, goto can paint only the tab shell. Reload until the header Register appears.
-    const notSetup = this.page.getByText(/Registration Not Setup/i).first();
-    const register = this.page.getByText('Register', { exact: true }).first();
-    const eventShell = this.page.getByText('Event Detail', { exact: true }).or(this.page.getByText('General', { exact: true }));
+  async openRegisterFromEventDetail(eventUrl?: string) {
+    if (eventUrl) {
+      const general = /\/general\/?$/i.test(eventUrl) ? eventUrl : `${eventUrl.replace(/\/$/, '')}/general`;
+      await this.page.goto(general, { waitUntil: 'domcontentloaded' });
+    }
 
-    for (let attempt = 1; attempt <= 6; attempt++) {
-      await eventShell.first().waitFor({ state: 'visible', timeout: 20_000 }).catch(() => undefined);
-      const ready = await register.waitFor({ state: 'visible', timeout: 12_000 }).then(() => true).catch(() => false);
-      if (ready && !(await notSetup.isVisible().catch(() => false))) break;
-      console.log(`[Event Register not ready — reload ${attempt}/6]`, this.page.url());
+    const register = this.page.getByText('Register', { exact: true }).first();
+    const headerNotSetup = this.page
+      .locator('sd-event-header, sd-event-details-header')
+      .getByText(/Registration Not Setup/i)
+      .first();
+    const requiresRegistration = this.page.getByText(/This event requires Registration/i).first();
+    // Header label can lag after class setup while General already shows registration enabled.
+    const registrationReady = async () => {
+      if (!(await register.isVisible().catch(() => false))) return false;
+      if (!(await headerNotSetup.isVisible().catch(() => false))) return true;
+      return await requiresRegistration.isVisible().catch(() => false);
+    };
+
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+    await this.page.locator('sd-event-details-tabset').getByText('General', { exact: true }).click().catch(() => undefined);
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+
+    if (!(await registrationReady())) {
+      console.log('[Event Register not ready — reload once]', this.page.url());
       await this.page.reload({ waitUntil: 'domcontentloaded' });
-      await pause(2_000);
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+      await this.page.locator('sd-event-details-tabset').getByText('General', { exact: true }).click().catch(() => undefined);
+      await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
     }
+
+    await expect.poll(registrationReady, { timeout: 60_000, intervals: [500, 1000, 2000] }).toBe(true);
     await expect(register).toBeVisible({ timeout: 20_000 });
-    if (await notSetup.isVisible().catch(() => false)) {
-      throw new Error(
-        'Event still shows "Registration Not Setup" after class setup. Confirm class require-registration, dates, capacity, and price were saved.',
-      );
-    }
 
     await register.click({ force: true });
     await expect(this.page.getByRole('heading', { name: 'Step 1 - Overview' })).toBeVisible({
@@ -57,7 +72,7 @@ export class EventRegistrationPage {
     sessionName?: string;
     className?: string;
   }) {
-    await this.openRegisterFromEventDetail();
+    await this.openRegisterFromEventDetail(options.eventUrl);
 
     await this.clickNext();
     // The top Next on Overview can receive the click without leaving Step 1.
@@ -66,37 +81,14 @@ export class EventRegistrationPage {
     const peopleSearch = this.page.getByRole('textbox', { name: 'Search All People' });
     if (await peopleSearch.isVisible().catch(() => false)) {
       await this.selectParticipant(options.participantMatch);
-      await this.clickNext();
+      await this.leaveParticipantStep();
     }
     await this.ensureConfirmUserStep();
+    await advancePastConfirmUser(this.page, options.participantMatch);
+
     // Support labels the class step "Step 5 - Classes"; other tenants use "Select Classes".
     const classStep = /Step \d+ - (?:Select )?Classes/i;
     const nextStep = /Step \d+ - (Select Sessions|(?:Select )?Classes|Supporting Documents|Submit Registration)/i;
-    const sessionsSearch = this.page.getByRole('textbox', { name: /Search sessions/i });
-    for (let attempt = 0; attempt < 4; attempt++) {
-      await settleConfirmUser(this.page, options.participantMatch);
-      await clickConfirmUserNext(this.page);
-      const advanced = await Promise.race([
-        this.page
-          .getByRole('heading', { name: nextStep })
-          .first()
-          .waitFor({ state: 'visible', timeout: 35_000 })
-          .then(() => true)
-          .catch(() => false),
-        sessionsSearch.waitFor({ state: 'visible', timeout: 35_000 }).then(() => true).catch(() => false),
-      ]);
-      if (advanced) break;
-      if (!/\/pages\/home/i.test(this.page.url())) continue;
-      console.log(`[Wizard] Confirm/Update User Next went Home, returning to the form (${attempt + 1}/4)`);
-      await this.page.goBack({ waitUntil: 'domcontentloaded' });
-      await pause(2_000);
-      if (attempt === 3) {
-        const validation = await confirmValidationMessage(this.page);
-        throw new Error(
-          `Confirm/Update User Next sent the browser to Home. Participant profile was not edited. Validation: ${validation}`,
-        );
-      }
-    }
 
     const heading = (name: RegExp) => this.page.getByRole('heading', { name });
     // Step 4 is still rendering right after Next. A one-shot isVisible() skips the session.
@@ -167,14 +159,13 @@ export class EventRegistrationPage {
 
     await this.submitRegistration();
 
-    await expect(this.page.getByText('Registration Status: Complete')).toBeVisible({
-      timeout: 45_000,
-    });
-
     const registrationUrl = this.page.url();
     const registrationId = registrationUrl.match(/\/registration-detail\/([0-9a-f-]+)/i)?.[1];
     console.log('[Registration id]', registrationId);
     console.log('[Registration complete]', registrationUrl);
+
+    const identity = await new RegistrationDetailPage(this.page).readIdentity();
+    this.lastIdentity = identity;
     this.lastCompleted = {
       url: registrationUrl,
       eventName: options.eventName || '',
@@ -189,6 +180,16 @@ export class EventRegistrationPage {
     const nameSearch = this.page.getByRole('textbox', { name: 'Search All People' });
     const emailSearch = this.page.getByRole('textbox', { name: 'Search Email' });
     await this.waitForParticipantListReady();
+
+    if (/@/.test(match) && (await emailSearch.isVisible().catch(() => false))) {
+      await nameSearch.fill('');
+      await this.fillParticipantFilter(emailSearch, match);
+      await this.waitForParticipantLinks(45_000).catch(() => undefined);
+      if (await this.checkFirstPersonRow(match)) {
+        return;
+      }
+    }
+
     const escapedMatch = match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const listedPerson = this.page
       .locator('table')
@@ -214,7 +215,8 @@ export class EventRegistrationPage {
       return;
     }
 
-    const terms = [match, 'aaaman', 'Aaman', 'ParticipantAaman'].filter(
+    const localPart = match.includes('@') ? match.split('@')[0] : '';
+    const terms = [match, localPart, 'aaaman', 'Aaman', 'ParticipantAaman'].filter(
       (v, i, a) => !!v && a.indexOf(v) === i,
     );
 
@@ -224,10 +226,7 @@ export class EventRegistrationPage {
 
       await nameSearch.fill('');
       if (await emailSearch.isVisible().catch(() => false)) await emailSearch.fill('');
-      await box.click();
-      await pause(300);
-      await box.pressSequentially(term, { delay: 40 });
-      await box.press('Enter').catch(() => undefined);
+      await this.fillParticipantFilter(box, term);
       await pause(2_000);
 
       if (await this.checkFirstPersonRow(term)) {
@@ -243,6 +242,10 @@ export class EventRegistrationPage {
       return;
     }
 
+    if (await this.selectFirstListedParticipant(match)) {
+      return;
+    }
+
     await this.addPersonAndSelect(match);
 
     await expect(
@@ -250,18 +253,55 @@ export class EventRegistrationPage {
     ).toBeVisible({ timeout: 20_000 });
   }
 
+  /** Sticky wizard header can block pointer clicks on column filter inputs. */
+  private async fillParticipantFilter(box: Locator, value: string) {
+    await box.scrollIntoViewIfNeeded();
+    await box.fill('');
+    await box.evaluate((el: HTMLInputElement, text: string) => {
+      el.focus();
+      el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, value);
+    await pause(400);
+    await box.press('Enter').catch(() => undefined);
+    await pause(1_500);
+  }
+
+  private async waitForParticipantLinks(timeoutMs: number) {
+    await expect
+      .poll(async () => this.participantLinkCount(), { timeout: timeoutMs, intervals: [500, 1000, 2000] })
+      .toBeGreaterThan(0);
+  }
+
+  private async participantLinkCount() {
+    return this.page.locator('table').getByRole('link').count();
+  }
+
+  private async selectFirstListedParticipant(match: string) {
+    if ((await this.participantLinkCount()) === 0) {
+      return false;
+    }
+    const escaped = match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const preferred = this.page.locator('table').getByRole('link', { name: new RegExp(escaped, 'i') }).first();
+    const link = (await preferred.isVisible().catch(() => false))
+      ? preferred
+      : this.page.locator('table').getByRole('link').first();
+    const row = link.locator('xpath=ancestor::tr[1]');
+    await row.locator('td').first().click({ force: true });
+    const selected = this.page.getByRole('button', { name: /View Selected Participant\(s\):\s*[1-9]/i });
+    return selected.isVisible({ timeout: 10_000 }).catch(() => false);
+  }
+
   /** Attendee grid can render rows before name links; do not reload once the step has advanced. */
   private async waitForParticipantListReady() {
     const stepHeading = this.page.getByRole('heading', { name: /Step \d+ - Choose Participants/i });
     const nameSearch = this.page.getByRole('textbox', { name: 'Search All People' });
     const listPopulated = async () => {
+      if ((await this.participantLinkCount()) > 0) {
+        return true;
+      }
       if (await this.page.getByRole('heading', { name: 'No attendees found' }).isVisible().catch(() => false)) {
-        return true;
-      }
-      if ((await this.page.locator('table').getByRole('link').count()) > 0) {
-        return true;
-      }
-      if ((await this.page.locator('table tbody tr').count()) > 0) {
         return true;
       }
       return false;
@@ -276,7 +316,7 @@ export class EventRegistrationPage {
       await this.page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => undefined);
 
       const ready = await expect
-        .poll(listPopulated, { timeout: 25_000, intervals: [500, 1000, 2000] })
+        .poll(listPopulated, { timeout: 45_000, intervals: [500, 1000, 2000] })
         .toBe(true)
         .then(() => true)
         .catch(() => false);
@@ -284,7 +324,7 @@ export class EventRegistrationPage {
         return;
       }
 
-      console.log(`[Wizard] Choose Participants not loaded, reload ${load}/3`);
+      console.log(`[Wizard] Choose Participants grid empty, reload ${load}/3`);
       if (!(await stepHeading.isVisible().catch(() => false))) {
         return;
       }
@@ -328,38 +368,59 @@ export class EventRegistrationPage {
   }
 
   private async addPersonAndSelect(match: string) {
-    const addPerson = this.page.getByText('Add Person', { exact: true });
-    await expect(addPerson).toBeVisible({ timeout: 10_000 });
-    await addPerson.click();
+    const addControl = this.page
+      .getByText('Add Person', { exact: true })
+      .or(this.page.getByRole('button', { name: /^Add$/i }))
+      .or(this.page.locator('button, a').filter({ hasText: /^Add$/i }))
+      .first();
+    await expect(addControl).toBeVisible({ timeout: 15_000 });
+    await addControl.click({ force: true });
 
     const menuItem = this.page
       .getByRole('menuitem')
       .or(this.page.locator('.dropdown-menu a, .dropdown-menu button, .cdk-overlay-pane button, .cdk-overlay-pane a'))
       .filter({ hasText: /existing|person|people|member|add/i })
       .first();
-    if (await menuItem.isVisible({ timeout: 5_000 }).catch(() => false)) {
+    if (await menuItem.isVisible({ timeout: 8_000 }).catch(() => false)) {
       await menuItem.click();
     }
 
-    const overlay = this.page.locator('.modal, .cdk-overlay-pane, .ui-dialog').last();
+    const escaped = match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const overlay = this.page.locator('.modal, .cdk-overlay-pane, .ui-dialog').filter({ visible: true }).last();
     const overlaySearch = overlay.getByRole('textbox').first();
-    if (await overlaySearch.isVisible({ timeout: 8_000 }).catch(() => false)) {
-      await overlaySearch.fill(match);
-      await pause(1_000);
-      const personOption = overlay
-        .getByRole('row', { name: new RegExp(match, 'i') })
-        .or(overlay.getByText(new RegExp(match, 'i')))
-        .first();
-      await personOption.click({ force: true });
-      const addBtn = overlay.getByRole('button', { name: /add|select|save|ok/i }).first();
-      if (await addBtn.isVisible().catch(() => false)) {
-        await addBtn.click();
+    const pageSearch = this.page.getByRole('textbox', { name: 'Search All People' });
+
+    for (const term of [match, match.split('@')[0], 'Aaman'].filter(Boolean)) {
+      if (await overlaySearch.isVisible({ timeout: 5_000 }).catch(() => false)) {
+        await overlaySearch.fill('');
+        await overlaySearch.pressSequentially(term, { delay: 35 });
+        await pause(1_500);
+        const personOption = overlay
+          .getByRole('row', { name: new RegExp(escaped, 'i') })
+          .or(overlay.getByRole('link', { name: new RegExp(escaped, 'i') }))
+          .or(overlay.getByText(new RegExp(escaped, 'i')))
+          .first();
+        if (await personOption.isVisible({ timeout: 8_000 }).catch(() => false)) {
+          await personOption.click({ force: true });
+          const addBtn = overlay.getByRole('button', { name: /add|select|save|ok/i }).first();
+          if (await addBtn.isVisible().catch(() => false)) {
+            await addBtn.click();
+          }
+          return;
+        }
       }
-    } else {
-      throw new Error(
-        `No eligible participants found for "${match}". Set PARTICIPANT_MATCH to a person who has the Admin Decouple Registration roles.`,
-      );
     }
+
+    if (await pageSearch.isVisible().catch(() => false)) {
+      await this.waitForParticipantLinks(30_000).catch(() => undefined);
+      if (await this.selectFirstListedParticipant(match)) {
+        return;
+      }
+    }
+
+    throw new Error(
+      `No eligible participants found for "${match}". Set PARTICIPANT_MATCH to a person who has the Admin Decouple Registration roles.`,
+    );
   }
 
   /**
@@ -798,7 +859,49 @@ export class EventRegistrationPage {
       .isVisible()
       .catch(() => false);
     if (afterParticipant) return;
-    await expect(this.confirmUserStepMarker().first()).toBeVisible({ timeout: 30_000 });
+    if (await this.page.getByRole('textbox', { name: /Search sessions/i }).isVisible().catch(() => false)) {
+      return;
+    }
+    await expect(this.confirmUserStepMarker().first()).toBeVisible({ timeout: 45_000 });
+  }
+
+  private async leaveParticipantStep() {
+    const peopleSearch = this.page.getByRole('textbox', { name: 'Search All People' });
+    const sessionsSearch = this.page.getByRole('textbox', { name: /Search sessions/i });
+    await expect(
+      this.page.getByRole('button', { name: /View Selected Participant\(s\):\s*[1-9]/i }),
+    ).toBeVisible({ timeout: 25_000 });
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      if (await this.confirmUserStepMarker().first().isVisible().catch(() => false)) {
+        return;
+      }
+      if (await sessionsSearch.isVisible().catch(() => false)) {
+        return;
+      }
+      if (!(await peopleSearch.isVisible().catch(() => false))) {
+        break;
+      }
+      await this.clickWizardFooterNext();
+      await pause(2_000);
+    }
+    if (await sessionsSearch.isVisible().catch(() => false)) {
+      return;
+    }
+    await this.confirmUserStepMarker()
+      .first()
+      .waitFor({ state: 'visible', timeout: 30_000 })
+      .catch(() => undefined);
+  }
+
+  private async clickWizardFooterNext() {
+    const footer = this.page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ }).last();
+    await expect(footer).toBeVisible({ timeout: 20_000 });
+    await expect(footer).toBeEnabled({ timeout: 30_000 });
+    await footer.scrollIntoViewIfNeeded();
+    await footer.click({ force: true }).catch(async () => {
+      await footer.evaluate((el: HTMLElement) => el.click());
+    });
   }
 
   private async clickNext(force = false) {

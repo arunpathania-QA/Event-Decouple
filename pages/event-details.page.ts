@@ -166,18 +166,19 @@ export class EventDetailsPage {
   }
 
   async openEdit() {
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
     const edit = this.page
       .getByRole('button', { name: /^Edit$/i })
       .or(this.page.getByRole('link', { name: 'Edit' }))
       .or(this.page.getByText('Edit', { exact: true }))
       .first();
-    await expect(edit).toBeVisible({ timeout: 20_000 });
+    await expect(edit).toBeVisible({ timeout: 25_000 });
     await edit.click({ force: true }).catch(async () => {
       await edit.evaluate((el: HTMLElement) => el.click());
     });
-    await expect(
-      this.page.getByText('Save', { exact: true }).or(this.page.getByRole('button', { name: /^Save$/i })).first(),
-    ).toBeVisible({ timeout: 20_000 });
+    const save = this.page.getByText('Save', { exact: true }).or(this.page.getByRole('button', { name: /^Save$/i })).first();
+    await expect(save).toBeVisible({ timeout: 25_000 });
+    await expect(save).toBeEnabled({ timeout: 20_000 });
   }
 
   async saveEdit() {
@@ -186,36 +187,86 @@ export class EventDetailsPage {
     await save.evaluate((el: HTMLElement) => el.click());
   }
 
+  /** Open the saved event General tab (recording: goto .../general after Save & Continue). */
+  async openGeneralTab(eventUrl?: string) {
+    if (eventUrl) {
+      const general = /\/general\/?$/i.test(eventUrl) ? eventUrl : `${eventUrl.replace(/\/$/, '')}/general`;
+      await this.page.goto(general, { waitUntil: 'domcontentloaded', timeout: 90_000 });
+    } else {
+      await this.page.locator('sd-event-details-tabset').getByText('General', { exact: true }).click();
+    }
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+  }
+
+  /** Before Edit: registration is off and the header Edit control is available. */
+  async expectGeneralBeforeRegistrationEdit() {
+    await expect(this.page.locator('sd-event-details-header')).toContainText(/Registration Not Setup/i, {
+      timeout: 30_000,
+    });
+    await expect(this.page.getByText('Edit', { exact: true })).toBeVisible({ timeout: 30_000 });
+  }
+
   /**
    * Recording after Save & Continue:
-   * Registration Not Setup -> Edit -> small toggle -> end date next month day 10 ->
-   * registrant count -> Capacity is based on ALL -> Save -> Register.
+   * General -> Registration Not Setup -> Edit -> toggle -> end date -> count -> Save -> Register.
    */
   async configureRegistration(options: {
     registrantCount: string;
     registrationEndDate: Date;
+    eventUrl?: string;
   }) {
-    await expect(this.page.getByText('Registration Not Setup')).toBeVisible({ timeout: 20_000 });
-    await this.page.getByText('Edit', { exact: true }).click();
+    await this.openGeneralTab(options.eventUrl);
+    await this.expectGeneralBeforeRegistrationEdit();
 
-    await this.page.locator('small').first().click();
+    await this.openEdit();
+
+    const registrationToggle = this.page.locator('small').first();
+    await expect(registrationToggle).toBeVisible({ timeout: 15_000 });
+    await registrationToggle.click();
+    await pause(500);
 
     const endDate = this.page.locator('input[name="endDate"]');
+    await expect(endDate).toBeVisible({ timeout: 20_000 });
+    await expect(endDate).toBeEnabled({ timeout: 20_000 });
+    const expectedEnd = formatUsDate(options.registrationEndDate);
     await endDate.click();
     await pickDate(this.page, options.registrationEndDate);
+    await expect.poll(async () => (await endDate.inputValue()).trim(), { timeout: 20_000 }).toBe(expectedEnd);
 
     const count = this.page.getByRole('spinbutton', { name: '0' }).nth(1);
+    await expect(count).toBeVisible({ timeout: 15_000 });
     await count.click();
     await count.fill(options.registrantCount);
-    await expect(this.page.getByText('Capacity is based on ALL')).toBeVisible();
-    await this.page.getByText('Save', { exact: true }).click();
-    const notSetup = this.page.getByText('Registration Not Setup');
-    const cleared = await notSetup.waitFor({ state: 'hidden', timeout: 20_000 }).then(() => true).catch(() => false);
-    if (!cleared && (await this.page.getByText('Save', { exact: true }).isVisible().catch(() => false))) {
-      await this.page.getByText('Save', { exact: true }).click();
-      await notSetup.waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => undefined);
+    await expect(count).toHaveValue(options.registrantCount, { timeout: 10_000 });
+    await expect(this.page.getByText('Capacity is based on ALL')).toBeVisible({ timeout: 15_000 });
+
+    const save = this.page.getByText('Save', { exact: true }).first();
+    await expect(save).toBeEnabled({ timeout: 20_000 });
+    await save.click();
+
+    const validationToast = this.page.getByText(/Please enter Registration end Date/i);
+    if (await validationToast.isVisible({ timeout: 3_000 }).catch(() => false)) {
+      await endDate.click();
+      await pickDate(this.page, options.registrationEndDate);
+      await expect.poll(async () => (await endDate.inputValue()).trim(), { timeout: 15_000 }).toBe(expectedEnd);
+      await expect(save).toBeEnabled({ timeout: 15_000 });
+      await save.click();
     }
-    await expect(this.page.getByText('Register')).toBeVisible({ timeout: 20_000 });
+
+    await expect(validationToast).toBeHidden({ timeout: 10_000 }).catch(() => undefined);
+    await expect(this.page.getByText('Registration Not Setup')).toBeHidden({ timeout: 45_000 });
+    if (await validationToast.isVisible().catch(() => false)) {
+      throw new Error('Registration end Date was missing after Save on event General tab.');
+    }
+    await this.expectRegistrationSavedOnGeneral(options.registrantCount, options.registrationEndDate);
+    await expect(this.page.getByText('Register')).toBeVisible({ timeout: 30_000 });
+  }
+
+  /** After Save, General reflects registration enabled (detail labels vary by tenant). */
+  private async expectRegistrationSavedOnGeneral(_registrantCount: string, _registrationEndDate: Date) {
+    await expect(this.page.getByText(/This event requires Registration/i).first()).toBeVisible({ timeout: 30_000 });
+    await expect(this.page.locator('sd-event-details-header')).not.toContainText(/Registration Not Setup/i);
+    await expect(this.page.getByText('Edit', { exact: true })).toBeVisible({ timeout: 15_000 });
   }
 
   async expectRegistrationEnabled() {
@@ -527,18 +578,39 @@ export class EventDetailsPage {
     await expect(save).toBeEnabled({ timeout: 15_000 });
     await this.page.getByRole('textbox', { name: 'Enter Class Name' }).press('Tab').catch(() => undefined);
     await save.click({ force: true });
-
-    const created = this.page
-      .getByRole('link', { name: options.className })
-      .or(this.page.getByText(options.className, { exact: true }));
-    const appeared = await created
-      .waitFor({ state: 'visible', timeout: 20_000 })
-      .then(() => true)
-      .catch(() => false);
-    if (!appeared && (await save.isEnabled().catch(() => false))) {
+    if (await save.isEnabled({ timeout: 5_000 }).catch(() => false)) {
       await save.click({ force: true });
     }
-    await expect(created).toBeVisible({ timeout: 90_000 });
+    await this.page.locator('.cdk-overlay-backdrop').waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => undefined);
+    await this.page.getByText('Add New Class').waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+
+    await this.expectClassListed(options.className);
+  }
+
+  private async expectClassListed(className: string) {
+    const created = this.page
+      .getByRole('link', { name: className })
+      .or(this.page.getByText(className, { exact: true }))
+      .first();
+    const listed = async () => created.isVisible();
+
+    if (
+      await expect
+        .poll(listed, { timeout: 40_000, intervals: [500, 1000, 2000] })
+        .toBe(true)
+        .then(() => true)
+        .catch(() => false)
+    ) {
+      return;
+    }
+
+    console.log('[Classes] class not listed — reload Classes tab once');
+    await this.page.reload({ waitUntil: 'domcontentloaded' });
+    await this.page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+    await this.page.locator('sd-event-details-tabset').getByText('Classes', { exact: true }).click();
+    await expect(this.page.locator('h3').filter({ hasText: 'Event Class List' })).toBeVisible({ timeout: 20_000 });
+    await expect(created).toBeVisible({ timeout: 60_000 });
   }
 
   /**

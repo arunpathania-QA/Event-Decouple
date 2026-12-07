@@ -101,7 +101,8 @@ export const test = base.extend<AppFixtures, WorkerFixtures>({
 
     const completed = registrationPage.lastCompleted;
     if (testInfo.status !== 'passed' || !completed) return;
-    const identity = await new RegistrationDetailPage(appPage).readIdentity();
+    const identity = registrationPage.lastIdentity;
+    if (!identity) return;
     const handoff = await saveRegistrationHandoff(appPage, identity, {
       eventName: completed.eventName,
       sessionName: completed.sessionName,

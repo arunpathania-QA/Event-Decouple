@@ -3,36 +3,37 @@ import { pause } from './pause';
 
 /**
  * Step 3 – Confirm/Update User Information.
- * Review the participant already shown on the page, then let the caller click Next once.
- * This step must not open Edit, fill fields, or click Save.
+ * Wait for the step to load (no edits), click footer Next, wait for Select Sessions.
  */
-export async function settleConfirmUser(page: Page, participantMatch: string): Promise<void> {
+function confirmUserStepMarker(page: Page) {
   const stepHeading = page.getByRole('heading', { name: /Confirm\/Update User/i });
   const contactDetails = page.getByText(/Contact Details|Basic Information/i).first();
-  await expect(stepHeading.or(contactDetails).first()).toBeVisible({ timeout: 30_000 });
+  return stepHeading.or(contactDetails).first();
+}
 
-  await page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => undefined);
+function footerConfirmNext(page: Page) {
+  return page
+    .locator(
+      'xpath=//button[@type="submit"][contains(normalize-space(.),"Next") and not(ancestor::*[@id="headerContainer" or @id="stickyheader"])]',
+    )
+    .last();
+}
+
+/** Wait until participant and email are shown and footer Next is enabled. Does not edit any fields. */
+export async function waitForConfirmUserLoaded(page: Page, participantMatch: string): Promise<void> {
+  await expect(confirmUserStepMarker(page)).toBeVisible({ timeout: 45_000 });
+  await page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
 
   const person = new RegExp(participantMatch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
   await expect(page.getByText(person).first()).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('sd-email-type-renderer').getByText(/@/).first()).toBeVisible({ timeout: 45_000 });
-  await expect(contactDetails).toBeVisible({ timeout: 15_000 });
-  await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => undefined);
 
-  const nextButtons = page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ });
-  const count = await nextButtons.count();
-  const next = count > 1 ? nextButtons.last() : count === 1 ? nextButtons.first() : page.getByRole('button', { name: /^Next$/ }).first();
-  await expect(next).toBeEnabled({ timeout: 45_000 });
+  await expect(footerConfirmNext(page)).toBeEnabled({ timeout: 45_000 });
 }
 
-/**
- * Confirm/Update User: the sticky header Next can post an incomplete user-info form to Home.
- * Footer submit Next is reliable across Support, QA, and Hotfix.
- */
+/** Footer submit Next only — not the sticky header Next. */
 export async function clickConfirmUserNext(page: Page): Promise<void> {
-  const submitNext = page.locator('button[type="submit"]').filter({ hasText: /^\s*Next\s*$/ });
-  const count = await submitNext.count();
-  const footer = count > 1 ? submitNext.last() : count === 1 ? submitNext.first() : page.getByRole('button', { name: /^Next$/ }).last();
+  const footer = footerConfirmNext(page);
   await footer.scrollIntoViewIfNeeded();
   await expect(footer).toBeEnabled({ timeout: 45_000 });
   await pause(500);
@@ -41,16 +42,53 @@ export async function clickConfirmUserNext(page: Page): Promise<void> {
   });
 }
 
-/** Visible persona validation text. Read this when Next leaves the step for Home. */
-export async function confirmValidationMessage(page: Page): Promise<string> {
-  const nodes = page.locator(
-    '.text-danger, .error-message, .toast-error, .alert-danger, .invalid-feedback, sd-email-type-renderer .ng-invalid, sd-phone-type-renderer .ng-invalid',
-  );
-  const messages: string[] = [];
-  const count = Math.min(await nodes.count(), 8);
-  for (let i = 0; i < count; i++) {
-    const text = (await nodes.nth(i).innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-    if (text && !messages.includes(text)) messages.push(text.slice(0, 200));
+async function sessionsGridReady(page: Page) {
+  const sessionsSearch = page.getByRole('textbox', { name: /Search sessions/i });
+  if (await sessionsSearch.isVisible().catch(() => false)) {
+    return true;
   }
-  return messages.join(' | ') || 'no validation message was visible';
+  return page
+    .getByRole('heading', { name: /Step \d+ - Select Sessions( and Activities)?/i })
+    .isVisible()
+    .catch(() => false);
+}
+
+/** Load Confirm/Update User, click Next once, wait for Select Sessions and Activities. */
+export async function advancePastConfirmUser(page: Page, participantMatch: string): Promise<void> {
+  if (await sessionsGridReady(page)) {
+    return;
+  }
+
+  await waitForConfirmUserLoaded(page, participantMatch);
+  console.log('[Confirm/Update User] loaded — clicking Next');
+  await clickConfirmUserNext(page);
+
+  const landed = async () => sessionsGridReady(page);
+  if (
+    await expect
+      .poll(landed, { timeout: 40_000, intervals: [500, 1000, 2000] })
+      .toBe(true)
+      .then(() => true)
+      .catch(() => false)
+  ) {
+    await page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => undefined);
+    return;
+  }
+
+  if (/\/pages\/home/i.test(page.url())) {
+    throw new Error('Confirm/Update User Next opened Home instead of Select Sessions.');
+  }
+
+  if (await confirmUserStepMarker(page).isVisible().catch(() => false)) {
+    console.log('[Confirm/Update User] still on step — clicking Next again');
+    await clickConfirmUserNext(page);
+    if (await expect.poll(landed, { timeout: 35_000, intervals: [500, 1000, 2000] }).toBe(true).catch(() => false)) {
+      return;
+    }
+  }
+
+  console.log('[Confirm/Update User] sessions grid not painted — reload once');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden', timeout: 90_000 }).catch(() => undefined);
+  await expect.poll(landed, { timeout: 45_000, intervals: [500, 1000, 2000] }).toBe(true);
 }
